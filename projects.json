@@ -191,7 +191,7 @@
   },
   "immich-dedupe": {
     "category": "Immich",
-    "description": "Deduplicate photos in Immich. Compare duplicate pairs side-by-side, choose which to keep, and trash the rest. Album memberships are merged to the kept asset before trashing.",
+    "description": "Deduplicate photos in Immich. Compare duplicate pairs side-by-side, choose which to keep, and trash the rest. Album memberships are merged to the kept asset before trashing, and description, location, favourite and rating can be copied across.",
     "title": "Immich Dedupe"
   },
   "immich-mass-rotate": {
