@@ -4,6 +4,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 /* Light theme (default) */
 :root {
   --bg: #f5f5f5;
@@ -547,6 +551,62 @@ body {
 
 .meta-value a:hover {
   text-decoration: underline;
+}
+
+.meta-sub {
+  font-size: 12px;
+  color: var(--label);
+  word-break: normal;
+}
+
+.meta-empty {
+  color: var(--empty-state);
+}
+
+.copy-meta {
+  padding: 10px 12px;
+  border-top: 1px solid var(--meta-border);
+  font-size: 13px;
+  display: grid;
+  gap: 8px;
+}
+
+.copy-title {
+  font-weight: 600;
+  color: var(--label);
+}
+
+.copy-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+
+  & label {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+  }
+}
+
+.copy-btn {
+  justify-self: start;
+  padding: 6px 12px;
+  border: 1px solid var(--btn-secondary-border);
+  border-radius: 4px;
+  background: var(--btn-secondary-bg);
+  color: var(--btn-secondary-text);
+  font: inherit;
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    background: var(--btn-secondary-hover);
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
 }
 
 /* Pagination */

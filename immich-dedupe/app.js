@@ -10,6 +10,8 @@ class ImmichDedupe {
     this.currentIndex = 0;
     this.decisions = new Map(); // duplicateId -> { keep: assetId, trash: [assetIds] }
     this.albumCache = new Map(); // assetId -> albums[]
+    this.assetCache = new Map(); // assetId -> Promise<asset details>
+    this.renderToken = 0;
 
     this.initElements();
     this.attachEventListeners();
@@ -206,6 +208,7 @@ class ImmichDedupe {
       this.decisions.clear();
 
       this.albumCache.clear();
+      this.assetCache.clear();
 
       // Auto-decide all groups based on file size
       this.autoDecideAll();
@@ -245,6 +248,7 @@ class ImmichDedupe {
     this.decisions.set(group.duplicateId, {
       keep: keepAsset.id,
       trash: trashAssets.map((a) => a.id),
+      manual: false,
     });
   }
 
@@ -264,6 +268,7 @@ class ImmichDedupe {
     const oldKeep = decision.keep;
     decision.keep = clickedAsset.id;
     decision.trash = assets.filter((a) => a.id !== clickedAsset.id).map((a) => a.id);
+    decision.manual = true;
 
     this.updateTrashCount();
     this.renderCurrentPair();
@@ -337,7 +342,28 @@ class ImmichDedupe {
     return [];
   }
 
+  // The duplicates endpoint omits exifInfo, so fetch full details per asset
+  fetchAssetDetails(asset) {
+    if (!this.assetCache.has(asset.id)) {
+      const { url, headers } = this.getApiConfig(`/api/assets/${asset.id}`);
+      const p = fetch(url, { headers })
+        .then((res) => {
+          if (!res.ok) throw new Error(`API Error: ${res.status}`);
+          return res.json();
+        })
+        .then((details) => Object.assign(asset, details))
+        .catch((e) => {
+          console.error('Error fetching asset', asset.id, e);
+          this.assetCache.delete(asset.id);
+          return asset;
+        });
+      this.assetCache.set(asset.id, p);
+    }
+    return this.assetCache.get(asset.id);
+  }
+
   async renderCurrentPair() {
+    const token = ++this.renderToken;
     const group = this.duplicates[this.currentIndex];
     if (!group) {
       this.compareView.innerHTML = '<div class="empty-state">No duplicates to show</div>';
@@ -345,23 +371,135 @@ class ImmichDedupe {
     }
 
     const assets = group.assets.filter((a) => !a.isTrashed);
+
+    const [albumResults] = await Promise.all([
+      Promise.all(assets.map((a) => this.fetchAlbums(a.id))),
+      Promise.all(assets.map((a) => this.fetchAssetDetails(a))),
+    ]);
+    if (token !== this.renderToken) return;
+
+    // File sizes are only known now, so re-run the auto pick unless overridden
+    if (!this.decisions.get(group.duplicateId)?.manual) {
+      this.autoDecideGroup(group);
+      this.updateTrashCount();
+    }
     const decision = this.decisions.get(group.duplicateId);
+    const keepIdx = assets.findIndex((a) => a.id === decision?.keep);
 
     this.compareView.innerHTML = '';
-
-    // Fetch albums for all assets in parallel
-    const albumPromises = assets.map((a) => this.fetchAlbums(a.id));
-    const albumResults = await Promise.all(albumPromises);
-
     for (let i = 0; i < assets.length; i++) {
       const asset = assets[i];
-      const albums = albumResults[i];
-      const isKeep = decision && decision.keep === asset.id;
-      const panel = this.createAssetPanel(asset, albums, isKeep, group);
+      const isKeep = i === keepIdx;
+      const panel = this.createAssetPanel(asset, albumResults[i], isKeep, group);
+      if (!isKeep && keepIdx >= 0) {
+        const copy = this.createCopyControls(asset, albumResults[i], assets[keepIdx], albumResults[keepIdx]);
+        if (copy) panel.querySelector('.metadata').appendChild(copy);
+      }
       this.compareView.appendChild(panel);
     }
 
     this.updatePagination();
+  }
+
+  copyOptions(src, keep, srcAlbums, keepAlbums) {
+    const s = src.exifInfo || {};
+    const k = keep.exifInfo || {};
+    const opts = [];
+
+    const keepIds = new Set(keepAlbums.map((a) => a.id));
+    const albums = srcAlbums.filter((a) => !keepIds.has(a.id));
+    if (albums.length) {
+      opts.push({ key: 'albums', label: `Albums (+${albums.length})`, checked: true, albums });
+    }
+    if (s.description && s.description !== k.description) {
+      opts.push({ key: 'description', label: 'Description', checked: !k.description });
+    }
+    const hasLoc = (e) => e.latitude != null && e.longitude != null;
+    if (hasLoc(s) && (s.latitude !== k.latitude || s.longitude !== k.longitude)) {
+      opts.push({ key: 'location', label: 'Location', checked: !hasLoc(k) });
+    }
+    if (src.isFavorite && !keep.isFavorite) {
+      opts.push({ key: 'favorite', label: 'Favourite', checked: true });
+    }
+    if (s.rating && s.rating !== k.rating) {
+      opts.push({ key: 'rating', label: `Rating (${s.rating})`, checked: !k.rating });
+    }
+    return opts;
+  }
+
+  createCopyControls(src, srcAlbums, keep, keepAlbums) {
+    const opts = this.copyOptions(src, keep, srcAlbums, keepAlbums);
+    if (!opts.length) return null;
+
+    const form = document.createElement('form');
+    form.className = 'copy-meta';
+    form.innerHTML = /* HTML */ `
+      <div class="copy-title">Copy to kept asset</div>
+      <div class="copy-options">
+        ${opts.map((o) => /* HTML */ `
+          <label><input type="checkbox" name="${o.key}" ${o.checked ? 'checked' : ''}> ${this.esc(o.label)}</label>
+        `).join('')}
+      </div>
+      <button type="submit" class="copy-btn">Copy metadata</button>
+    `;
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const chosen = opts.filter((o) => form.elements[o.key].checked);
+      if (!chosen.length) return;
+      form.querySelector('button').disabled = true;
+      await this.copyMetadata(src, keep, chosen);
+    });
+
+    return form;
+  }
+
+  async copyMetadata(src, keep, chosen) {
+    const s = src.exifInfo || {};
+    const dryRun = this.dryRunInput.checked;
+    const body = {};
+    let albums = [];
+
+    for (const o of chosen) {
+      if (o.key === 'albums') albums = o.albums;
+      if (o.key === 'description') body.description = s.description;
+      if (o.key === 'location') {
+        body.latitude = s.latitude;
+        body.longitude = s.longitude;
+      }
+      if (o.key === 'favorite') body.isFavorite = true;
+      if (o.key === 'rating') body.rating = s.rating;
+    }
+
+    if (dryRun) {
+      for (const a of albums) console.log(`[DRY RUN] Would add asset ${keep.id} to album "${a.albumName || a.id}"`);
+      if (Object.keys(body).length) console.log(`[DRY RUN] Would update asset ${keep.id}:`, body);
+      this.setStatus('Dry run: metadata copy logged to console', 'success');
+      this.renderCurrentPair();
+      return;
+    }
+
+    this.setStatus('Copying metadata...', 'loading');
+    try {
+      for (const a of albums) await this.addAssetToAlbum(a.id, keep.id);
+      if (Object.keys(body).length) {
+        const { url, headers } = this.getApiConfig(`/api/assets/${keep.id}`);
+        const res = await fetch(url, { method: 'PUT', headers, body: JSON.stringify(body) });
+        if (!res.ok) throw new Error(`Update failed: ${res.status}`);
+      }
+      this.setStatus('Metadata copied', 'success');
+    } catch (e) {
+      console.error('Copy metadata failed', e);
+      this.setStatus(`Error: ${e.message}`, 'error');
+    }
+
+    this.albumCache.delete(keep.id);
+    this.assetCache.delete(keep.id);
+    this.renderCurrentPair();
+  }
+
+  esc(str) {
+    return String(str ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
   }
 
   createAssetPanel(asset, albums, isKeep, group) {
@@ -392,7 +530,11 @@ class ImmichDedupe {
     let locationStr = 'Unknown';
     if (exif.city || exif.state || exif.country) {
       locationStr = [exif.city, exif.state, exif.country].filter(Boolean).join(', ');
+    } else if (exif.latitude != null && exif.longitude != null) {
+      locationStr = `${exif.latitude.toFixed(5)}, ${exif.longitude.toFixed(5)}`;
     }
+    const albumNames = albums.map((a) => a.albumName).filter(Boolean).join(', ');
+    const description = exif.description || '';
 
     // Determine if values differ from other assets in group to highlight
     const otherAssets = group.assets.filter((a) => a.id !== asset.id && !a.isTrashed);
@@ -414,7 +556,7 @@ class ImmichDedupe {
             <path d="M16,12V4H17V2H7V4H8V12L6,14V16H11.2V22H12.8V16H18V14L16,12Z"/>
           </svg>
         </div>
-        <img src="${this.getThumbnailUrl(asset.id)}" alt="${asset.originalFileName}" />
+        <img src="${this.getThumbnailUrl(asset.id)}" alt="${this.esc(asset.originalFileName)}" />
         <button class="toggle-btn ${isKeep ? 'keep' : 'trash'}">${isKeep ? 'Keep' : 'Trash'}</button>
       </div>
       <div class="metadata">
@@ -422,19 +564,19 @@ class ImmichDedupe {
           <div class="meta-icon">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M14,2H6A2,2 0 0,0 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2M18,20H6V4H13V9H18V20Z"/></svg>
           </div>
-          <div class="meta-value">${asset.originalFileName || 'Unknown'}</div>
+          <div class="meta-value">${this.esc(asset.originalFileName || 'Unknown')}</div>
         </div>
         <div class="meta-row">
           <div class="meta-icon">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M17,3H7A2,2 0 0,0 5,5V21L12,18L19,21V5A2,2 0 0,0 17,3Z"/></svg>
           </div>
-          <div class="meta-value">In ${albums.length} album${albums.length !== 1 ? 's' : ''}</div>
+          <div class="meta-value">In ${albums.length} album${albums.length !== 1 ? 's' : ''}${albumNames ? `<div class="meta-sub">${this.esc(albumNames)}</div>` : ''}</div>
         </div>
         <div class="meta-row">
           <div class="meta-icon">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M14,2H6A2,2 0 0,0 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2M13,9V3.5L18.5,9H13Z"/></svg>
           </div>
-          <div class="meta-value ${isLarger && !isSmaller ? 'highlight-green' : ''} ${isSmaller && !isLarger ? 'highlight' : ''}">${fileSizeFormatted}</div>
+          <div class="meta-value ${isLarger && !isSmaller ? 'highlight-green' : ''} ${isSmaller && !isLarger ? 'highlight' : ''}">${fileSize ? fileSizeFormatted : 'Unknown size'}</div>
         </div>
         <div class="meta-row">
           <div class="meta-icon">
@@ -458,7 +600,13 @@ class ImmichDedupe {
           <div class="meta-icon">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12,11.5A2.5,2.5 0 0,1 9.5,9A2.5,2.5 0 0,1 12,6.5A2.5,2.5 0 0,1 14.5,9A2.5,2.5 0 0,1 12,11.5M12,2A7,7 0 0,0 5,9C5,14.25 12,22 12,22C12,22 19,14.25 19,9A7,7 0 0,0 12,2Z"/></svg>
           </div>
-          <div class="meta-value">${locationStr}</div>
+          <div class="meta-value">${this.esc(locationStr)}</div>
+        </div>
+        <div class="meta-row">
+          <div class="meta-icon">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M3,3H21V5H3V3M3,7H15V9H3V7M3,11H21V13H3V11M3,15H15V17H3V15M3,19H21V21H3V19Z"/></svg>
+          </div>
+          <div class="meta-value ${description ? '' : 'meta-empty'}">${description ? this.esc(description) : 'No description'}</div>
         </div>
       </div>
     `;
