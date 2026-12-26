@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description"
+    content="Convert Flipper Zero .sub files into Sonoff RF Bridge commands for ESPHome: send_code for 24-bit Princeton keys, B0 send_raw for RAW recordings.">
+  <meta name="category" content="Home Assistant">
+  <title>Flipper to RF Bridge</title>
+  <link rel="icon" type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Epath%7Bstroke:%2318181b%7D@media (prefers-color-scheme:dark)%7Bpath%7Bstroke:%23fafafa%7D%7D%3C/style%3E%3Cpath fill='none' stroke-width='2.5' d='M1 18h4V6h4v12h6V6h4v12h4'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+  <main class="container">
+    <header>
+      <h1>Flipper to RF Bridge</h1>
+      <p class="subtitle">Turns a Flipper Zero <code>.sub</code> file into a Sonoff RF Bridge command for ESPHome.
+        Files stay in your browser.</p>
+    </header>
+
+    <button class="drop-zone" id="drop-zone" type="button">
+      <strong id="drop-title">Drop a .sub file anywhere</strong>
+      <span id="drop-hint">or click to choose one</span>
+    </button>
+    <input type="file" id="file-input" accept=".sub" aria-label="Choose a .sub file" hidden>
+
+    <script>
+      // Catches files before the modules load. script.js calls earlyFile.register().
+      window.earlyFile = (() => {
+        const input = document.getElementById('file-input');
+        const hasFile = (event) => event.dataTransfer?.types.includes('Files');
+        let pending = null;
+        let handler = null;
+        let depth = 0;
+
+        const accept = (file) => {
+          if (!file) return;
+          if (handler) handler(file);
+          else pending = file;
+        };
+        const setDepth = (value) => {
+          depth = Math.max(0, value);
+          document.body.classList.toggle('dragover', depth > 0);
+        };
+
+        document.getElementById('drop-zone').addEventListener('click', () => input.click());
+        input.addEventListener('change', () => {
+          accept(input.files[0]);
+          input.value = '';
+        });
+        addEventListener('dragenter', (event) => {
+          if (!hasFile(event)) return;
+          event.preventDefault();
+          setDepth(depth + 1);
+        });
+        addEventListener('dragover', (event) => {
+          if (hasFile(event)) event.preventDefault();
+        });
+        addEventListener('dragleave', (event) => {
+          if (hasFile(event)) setDepth(depth - 1);
+        });
+        addEventListener('drop', (event) => {
+          if (!hasFile(event)) return;
+          event.preventDefault();
+          setDepth(0);
+          accept(event.dataTransfer.files[0]);
+        });
+
+        return {
+          register(fn) {
+            handler = fn;
+            if (pending) fn(pending);
+            pending = null;
+          },
+        };
+      })();
+    </script>
+
+    <section class="limits" aria-labelledby="limits-title">
+      <h2 id="limits-title">Limits</h2>
+      <ul>
+        <li>433.92 MHz OOK only.</li>
+        <li>No rolling codes. A RAW file doesn’t say whether it holds one.</li>
+        <li>RAW needs <a href="https://github.com/Portisch/RF-Bridge-EFM8BB1">Portisch</a> or
+          <a href="https://github.com/mightymos/RF-Bridge-OB38S003">Mightymos</a> firmware on the radio chip.</li>
+      </ul>
+    </section>
+
+    <div class="notice error" id="error" role="alert" hidden></div>
+
+    <div id="result" hidden>
+      <p class="summary" id="summary"></p>
+      <ul class="notice warning" id="warnings" hidden></ul>
+
+      <section id="raw-controls" aria-labelledby="signal-title">
+        <h2 id="signal-title">Signal</h2>
+        <div class="fields">
+          <label class="wide">Repeat
+            <select id="repeat"></select>
+          </label>
+          <label>Split on gaps over (µs)
+            <input type="number" id="gap" min="500" max="100000" step="100" required>
+          </label>
+          <label>Transmissions
+            <input type="number" id="transmissions" min="1" max="255" value="9" required>
+          </label>
+          <label class="wide">Bucket tolerance: <output id="tolerance-value" for="tolerance">±25%</output>
+            <input type="range" id="tolerance" min="5" max="45" value="25">
+          </label>
+        </div>
+      </section>
+
+      <div id="output">
+        <section aria-labelledby="wave-title">
+          <div class="section-head">
+            <h2 id="wave-title">Waveform</h2>
+            <label class="zoom">Zoom <input type="range" id="zoom" min="0" max="1" step="0.01" value="0"></label>
+          </div>
+          <ul class="legend" id="legend"></ul>
+          <div class="wave-scroll" id="wave" tabindex="0" role="group" aria-label="Waveform. Timings are in the table below."></div>
+          <p class="readout" id="readout"></p>
+          <p id="stats"></p>
+          <details>
+            <summary><span class="chevron" aria-hidden="true"></span>Timings table</summary>
+            <div class="table-scroll" id="timings" tabindex="0" role="group" aria-label="Timings"></div>
+          </details>
+        </section>
+
+        <section aria-labelledby="yaml-title">
+          <h2 id="yaml-title">ESPHome action</h2>
+          <div class="fields">
+            <label class="wide">Action name
+              <input type="text" id="action-name" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+          <div class="code-block">
+            <div class="copy">
+              <button type="button" class="btn" data-copy="yaml" aria-label="Copy ESPHome action">Copy</button>
+              <span class="tip" role="status"></span>
+            </div>
+            <pre tabindex="0"><code id="yaml"></code></pre>
+          </div>
+          <p class="hint">Needs a working <a href="https://esphome.io/components/rf_bridge/">rf_bridge</a> setup.</p>
+        </section>
+
+        <section aria-labelledby="webhook-title">
+          <details id="webhook">
+            <summary>
+              <span class="chevron" aria-hidden="true"></span>
+              <h2 id="webhook-title">Send through Home Assistant</h2>
+            </summary>
+            <form id="webhook-form">
+              <div class="fields">
+                <label class="wide">Webhook URL
+                  <input type="url" id="webhook-url" required autocomplete="off" spellcheck="false" pattern="https?://.+"
+                    placeholder="https://home.example/api/webhook/a-long-random-id" aria-describedby="webhook-hint">
+                </label>
+                <label class="wide">ESPHome device name
+                  <input type="text" id="node-name" value="rf_bridge" autocomplete="off" spellcheck="false">
+                </label>
+              </div>
+              <p class="hint" id="webhook-hint">The URL is a secret: anyone on your network who has it can transmit. It is not saved.</p>
+              <div class="actions">
+                <button type="submit" class="btn primary" id="send">Send now</button>
+                <button type="button" class="btn" id="random-id">New webhook ID</button>
+                <span id="send-status" role="status"></span>
+              </div>
+            </form>
+            <h3>1. ESPHome</h3>
+            <p class="hint">Add once. These actions take any code.</p>
+            <div class="code-block">
+              <div class="copy">
+                <button type="button" class="btn" data-copy="receiver-yaml" aria-label="Copy ESPHome webhook actions">Copy</button>
+                <span class="tip" role="status"></span>
+              </div>
+              <pre tabindex="0"><code id="receiver-yaml"></code></pre>
+            </div>
+            <h3>2. Home Assistant automation</h3>
+            <p class="hint">Works for every file you convert here.</p>
+            <div class="code-block">
+              <div class="copy">
+                <button type="button" class="btn" data-copy="automation-yaml" aria-label="Copy Home Assistant automation">Copy</button>
+                <span class="tip" role="status"></span>
+              </div>
+              <pre tabindex="0"><code id="automation-yaml"></code></pre>
+            </div>
+          </details>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="script.js"></script>
+  <script>navigator.serviceWorker?.register("/sw.js")</script>
+</body>
+
+</html>
