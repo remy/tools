@@ -18,7 +18,7 @@
 // Stamped with the deploy's commit SHA by .github/workflows/update_index.yml,
 // so every deploy gets its own cache and is fetched fresh rather than being
 // served from the previous deploy's entries.
-const VERSION = '613752f7f934b015cb0b17f24d4cbe1436f21a84';
+const VERSION = 'e3f3d2f03e9758a9ca1552dfaa52a1306cbe705c';
 const CACHE_NAME = `tools-${VERSION}`;
 
 // One generation of history, kept so the first load after a deploy — which has
